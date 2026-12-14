@@ -1,21 +1,118 @@
 name: Dependabot auto-merge
 
+# main requires the CI check and does not require the branch to be up to
+# date, so native auto-merge waits for that check. Squash matches the
+# previous Dependabot merge history. Settings → General → Allow auto-merge
+# must stay enabled, or `gh pr merge --auto` cannot arm a pull request.
+#
+# Runs on push and workflow_dispatch (not pull_request_target). On a public
+# repository GitHub blocks pull_request_target unless an Actions policy
+# allows it, and those runs failed at startup since about 4 Dec 2026.
+
 on:
-  pull_request_target:
+  pull_request:
+    types: [opened, synchronize, reopened]
     branches: [main]
-    types: [opened, reopened, synchronize]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
+  # statusCheckRollup is denied without this.
+  checks: read
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
 
 jobs:
-  enable-auto-merge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+  dependabot:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
-      - name: Queue merge after required CI checks pass
+      - name: Auto-merge Dependabot pull requests
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto --squash "$PR_URL"
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+
+          merge_now() {
+            local number="$1"
+            local output
+            echo "#$number is mergeable; merging now"
+            if output=$(gh pr merge "$number" --repo "$REPO" --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+            return 1
+          }
+
+          merge_one() {
+            local number="$1"
+            local output method state
+
+            echo "Arming auto-merge for #$number"
+            if output=$(gh pr merge "$number" --repo "$REPO" --auto --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+
+            # `gh pr merge --auto` fails with "in clean status" when the pull
+            # request is already green, and "in unstable status" when it is
+            # mergeable but a non-required check is still non-green. Merge now.
+            if printf '%s\n' "$output" | grep -Eqi 'in clean status|already mergeable|in unstable status'; then
+              merge_now "$number"
+              return $?
+            fi
+
+            method=$(gh pr view "$number" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""' || true)
+            if [ "$method" = "SQUASH" ]; then
+              echo "Auto-merge already enabled for #$number"
+              return 0
+            fi
+
+            state=$(gh pr view "$number" --repo "$REPO" --json state --jq '.state' || true)
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
+              echo "#$number is $state"
+              return 0
+            fi
+
+            echo "Could not enable auto-merge for #$number"
+            return 1
+          }
+
+          failed=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            merge_one "$PR_NUMBER" || failed=1
+          else
+            found=0
+            while IFS= read -r number; do
+              [ -z "$number" ] && continue
+              found=1
+              merge_one "$number" || failed=1
+            done < <(
+              gh pr list \
+                --repo "$REPO" \
+                --base main \
+                --state open \
+                --author "app/dependabot" \
+                --limit 100 \
+                --json number,isDraft \
+                --jq '.[] | select(.isDraft | not) | .number'
+            )
+            if [ "$found" -eq 0 ]; then
+              echo "No open Dependabot pull requests"
+            fi
+          fi
+
+          exit "$failed"
